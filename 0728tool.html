@@ -1,0 +1,468 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>航廈出境疏運與壅塞自動分析工具</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/PapaParse/5.4.1/papaparse.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-annotation@3.0.1/dist/chartjs-plugin-annotation.min.js"></script>
+    <style>
+        body { font-family: "Microsoft JhengHei", sans-serif; margin: 30px; background-color: #f4f6f9; color: #333; }
+        .container { max-width: 1000px; margin: 0 auto; background: white; padding: 25px; border-radius: 10px; box-shadow: 0 2px 8px rgba(0,0,0,0.1); }
+        h1 { color: #1a365d; text-align: center; margin-bottom: 20px; }
+        
+        .settings-area { background: #e0e7ff; padding: 15px; border-radius: 8px; margin-bottom: 20px; display: flex; gap: 20px; justify-content: center; align-items: center; font-weight: bold; flex-wrap: wrap; }
+        .settings-area input { padding: 5px; font-size: 1em; width: 60px; text-align: center; border: 1px solid #ccc; border-radius: 4px; }
+        
+        .upload-area { border: 2px dashed #cbd5e1; padding: 20px; text-align: center; border-radius: 8px; background: #f8fafc; margin-bottom: 20px; }
+        .report-box { background: #e2e8f0; padding: 18px; border-radius: 6px; font-family: monospace; font-size: 1.05em; line-height: 1.6; white-space: pre-wrap; margin-bottom: 25px; }
+        
+        .chart-header { display: flex; justify-content: space-between; align-items: center; margin-top: 30px; margin-bottom: 10px; }
+        .chart-header h2 { margin: 0; color: #333; }
+        .chart-container { position: relative; margin-bottom: 40px; height: 380px; background: white; }
+        
+        button { background: #2563eb; color: white; border: none; padding: 10px 20px; font-size: 1em; border-radius: 5px; cursor: pointer; font-weight: bold; transition: background 0.3s; }
+        button:hover { background: #1d4ed8; }
+        
+        .copy-btn { background: #10b981; font-size: 0.9em; padding: 8px 15px; }
+        .copy-btn:hover { background: #059669; }
+
+        .table-container h3 { color: #b91c1c; margin-bottom: 5px; border-bottom: 2px solid #b91c1c; padding-bottom: 5px;}
+        .table-container h4 { color: #4338ca; margin: 15px 0 5px 0; }
+        .detail-table { width: 100%; border-collapse: collapse; margin-bottom: 20px; font-size: 0.95em; text-align: center; }
+        .detail-table th, .detail-table td { border: 1px solid #cbd5e1; padding: 8px; }
+        .detail-table th { background-color: #f1f5f9; color: #334155; }
+        .detail-table tr:nth-child(even) { background-color: #f8fafc; }
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <h1>🛫 航廈出境疏運自動分析工具</h1>
+    
+    <div class="settings-area">
+        <label>1️⃣ 壅塞判定門檻：預估等候時間達 <input type="number" id="waitThreshold" value="15" min="1"> 分鐘</label>
+        <label>2️⃣ 斷開判定門檻：間隔超過 <input type="number" id="gapThreshold" value="30" min="0"> 分鐘視為新時段</label>
+    </div>
+
+    <div class="upload-area">
+        <p>請同時選擇或拖曳上傳 <b>T1 與 T2 的 CSV 資料檔案</b>（可多選）：</p>
+        <input type="file" id="csvFiles" accept=".csv" multiple>
+        <br><br>
+        <button onclick="processFiles()">開始分析 05:00~16:00 數據</button>
+    </div>
+
+    <h2>📝 分析結論文字</h2>
+    <div id="reportOutput" class="report-box">請在上傳檔案後點擊「開始分析」...</div>
+
+    <div id="tableOutput" class="table-container"></div>
+
+    <div class="chart-header">
+        <h2>📊 T1 時序趨勢圖</h2>
+        <button class="copy-btn" onclick="copyChartToClipboard('chartT1')">📋 複製圖片</button>
+    </div>
+    <div class="chart-container">
+        <canvas id="chartT1"></canvas>
+    </div>
+
+    <div class="chart-header">
+        <h2>📊 T2 時序趨勢圖</h2>
+        <button class="copy-btn" onclick="copyChartToClipboard('chartT2')">📋 複製圖片</button>
+    </div>
+    <div class="chart-container">
+        <canvas id="chartT2"></canvas>
+    </div>
+</div>
+
+<script>
+let chartT1Instance = null;
+let chartT2Instance = null;
+
+const pluginBgWhite = {
+    id: 'customCanvasBackgroundColor',
+    beforeDraw: (chart) => {
+        const ctx = chart.canvas.getContext('2d');
+        ctx.save();
+        ctx.globalCompositeOperation = 'destination-over';
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, chart.width, chart.height);
+        ctx.restore();
+    }
+};
+
+// 輔助函式：防呆讀取 CSV 欄位 (自動去除潛在的 BOM 與空白)
+function getCleanValue(row, targetName) {
+    if (row[targetName] !== undefined) return row[targetName];
+    for (let k in row) {
+        let cleanKey = k.replace(/^[\uFEFF\u200B\s]+|[\uFEFF\u200B\s]+$/g, '');
+        if (cleanKey === targetName) return row[k];
+    }
+    return null;
+}
+
+function processFiles() {
+    const fileInput = document.getElementById('csvFiles');
+    const files = fileInput.files;
+
+    if (files.length < 2) {
+        alert("請同時選擇 T1 與 T2 兩個 CSV 檔案！");
+        return;
+    }
+
+    let parsedData = {};
+    let readCount = 0;
+
+    Array.from(files).forEach(file => {
+        Papa.parse(file, {
+            header: true,
+            skipEmptyLines: true,
+            complete: function(results) {
+                const data = results.data;
+                if (data.length > 0) {
+                    let terminal = getCleanValue(data[0], '航廈');
+                    if (terminal) {
+                        parsedData[terminal.trim()] = data;
+                    }
+                }
+                readCount++;
+                if (readCount === files.length) {
+                    if (parsedData['T1'] && parsedData['T2']) {
+                        generateReportAndCharts(parsedData['T1'], parsedData['T2']);
+                    } else {
+                        alert("解析失敗，請確認上傳的檔案包含 T1 與 T2，且有『航廈』欄位。");
+                    }
+                }
+            }
+        });
+    });
+}
+
+function filterTimeAndAnalyze(data, waitThreshold, gapThreshold) {
+    let filteredRaw = [];
+    let congestedRows = [];
+
+    data.forEach(row => {
+        const timeStr = getCleanValue(row, '時間');
+        if (!timeStr) return;
+        
+        let year, month, day, hour, min;
+        
+        // 超強大正則：不管中間是空格、T、還是"上午/下午"，自動萃取所有數字
+        const regex = /(\d{4})[/-](\d{1,2})[/-](\d{1,2})[^\d]+(\d{1,2}):(\d{1,2})/;
+        const match = timeStr.match(regex);
+
+        if (match) {
+            year = parseInt(match[1], 10);
+            month = parseInt(match[2], 10);
+            day = parseInt(match[3], 10);
+            hour = parseInt(match[4], 10);
+            min = parseInt(match[5], 10);
+            
+            // 判斷 Excel 產生的 AM/PM 格式
+            if (timeStr.includes('下午') || timeStr.toUpperCase().includes('PM')) {
+                if (hour < 12) hour += 12;
+            } else if (timeStr.includes('上午') || timeStr.toUpperCase().includes('AM')) {
+                if (hour === 12) hour = 0;
+            }
+        } else {
+            // 退回機制
+            const fallbackDate = new Date(timeStr.replace(/-/g, "/"));
+            if (isNaN(fallbackDate.getTime())) return;
+            year = fallbackDate.getFullYear();
+            month = fallbackDate.getMonth() + 1;
+            day = fallbackDate.getDate();
+            hour = fallbackDate.getHours();
+            min = fallbackDate.getMinutes();
+        }
+
+        // 篩選 05:00 至 16:00
+        if ( (hour > 5 || (hour === 5 && min >= 0)) && (hour < 16 || (hour === 16 && min === 0)) ) {
+            const timeFormatted = `${String(hour).padStart(2, '0')}:${String(min).padStart(2, '0')}`;
+            const waitTime = parseFloat(getCleanValue(row, '預估等候時間(分)')) || 0;
+            const queueCount = parseInt(getCleanValue(row, '排隊總人數(人)')) || 0;
+            const secOpen = parseInt(getCleanValue(row, '安檢開啟數量(台)')) || 0;
+            const secQueue = parseInt(getCleanValue(row, '安檢區排隊人數')) || 0;
+
+            const record = {
+                dateObj: new Date(year, month - 1, day, hour, min), 
+                dayNum: day,
+                time: timeFormatted,
+                waitTime: waitTime,
+                queueCount: queueCount,
+                secOpen: secOpen,
+                secQueue: secQueue
+            };
+
+            filteredRaw.push(record);
+
+            if (waitTime >= waitThreshold) {
+                congestedRows.push(record);
+            }
+        }
+    });
+
+    // 壅塞時段分組邏輯
+    let congestionPeriods = [];
+    if (congestedRows.length > 0) {
+        let currentGroup = [congestedRows[0]];
+
+        for (let i = 1; i < congestedRows.length; i++) {
+            const prevTime = currentGroup[currentGroup.length - 1].dateObj;
+            const currTime = congestedRows[i].dateObj;
+            const diffMins = (currTime - prevTime) / (1000 * 60);
+
+            if (diffMins > gapThreshold) {
+                congestionPeriods.push(summarizeGroup(currentGroup));
+                currentGroup = [congestedRows[i]];
+            } else {
+                currentGroup.push(congestedRows[i]);
+            }
+        }
+        if (currentGroup.length > 0) {
+            congestionPeriods.push(summarizeGroup(currentGroup));
+        }
+    }
+
+    // 計算 5 分鐘切點平均數據
+    let fiveMinAggregated = [];
+    let buckets = {};
+
+    filteredRaw.forEach(row => {
+        const d = row.dateObj;
+        const hour = d.getHours();
+        const min = d.getMinutes();
+        const bucketMin = Math.floor(min / 5) * 5;
+        const bucketKey = `${String(hour).padStart(2, '0')}:${String(bucketMin).padStart(2, '0')}`;
+
+        if (!buckets[bucketKey]) buckets[bucketKey] = [];
+        buckets[bucketKey].push(row);
+    });
+
+    Object.keys(buckets).sort().forEach(key => {
+        const group = buckets[key];
+        const avgQueue = group.reduce((sum, item) => sum + item.queueCount, 0) / group.length;
+        const avgWait = group.reduce((sum, item) => sum + item.waitTime, 0) / group.length;
+
+        fiveMinAggregated.push({
+            time: key,
+            queueCount: parseFloat(avgQueue.toFixed(1)),
+            waitTime: parseFloat(avgWait.toFixed(1))
+        });
+    });
+
+    return { filteredRaw, fiveMinAggregated, congestionPeriods };
+}
+
+function summarizeGroup(rows) {
+    const startTime = rows[0].time;
+    const endTime = rows[rows.length - 1].time;
+    const duration = rows.length;
+    const maxWait = Math.max(...rows.map(r => r.waitTime));
+
+    return { start: startTime, end: endTime, duration: duration, maxWait: maxWait, rows: rows };
+}
+
+function generateReportAndCharts(t1Raw, t2Raw) {
+    const waitThreshold = parseInt(document.getElementById('waitThreshold').value) || 15;
+    const gapThreshold = parseInt(document.getElementById('gapThreshold').value) || 30;
+
+    const t1Res = filterTimeAndAnalyze(t1Raw, waitThreshold, gapThreshold);
+    const t2Res = filterTimeAndAnalyze(t2Raw, waitThreshold, gapThreshold);
+
+    let dayFormatted = "XX";
+    if (t1Res.filteredRaw.length > 0) dayFormatted = t1Res.filteredRaw[0].dayNum;
+    else if (t2Res.filteredRaw.length > 0) dayFormatted = t2Res.filteredRaw[0].dayNum;
+
+    const now = new Date();
+    const yyyy = now.getFullYear();
+    const mm = String(now.getMonth() + 1).padStart(2, '0');
+    const dd = String(now.getDate()).padStart(2, '0');
+    const hh = String(now.getHours()).padStart(2, '0');
+    const min = String(now.getMinutes()).padStart(2, '0');
+    const genTimeStr = `【資料產製時間: ${yyyy}年${mm}月${dd}日，${hh}:${min}】`;
+
+    // 結論文字
+    let report = `今(${dayFormatted})日T1、T2出境重點監控時段疏運摘報：\n`;
+
+    // T1 結論
+    if (t1Res.congestionPeriods.length === 0) {
+        report += `1. T1：出境動線順暢，人潮順利疏運。\n`;
+    } else if (t1Res.congestionPeriods.length === 1) {
+        const p = t1Res.congestionPeriods[0];
+        report += `1. T1：出境動線有壅塞情況，壅塞時段為${p.start}~${p.end} (發生${p.duration}分鐘)，最大等候時間為 ${p.maxWait} 分鐘。\n`;
+    } else {
+        report += `1. T1：出境動線有壅塞情況：\n`;
+        t1Res.congestionPeriods.forEach((p, idx) => {
+            report += `   (${idx + 1}) 壅塞時段為${p.start}~${p.end} (發生${p.duration}分鐘)，最大等候時間為 ${p.maxWait} 分鐘。\n`;
+        });
+    }
+
+    // T2 結論
+    if (t2Res.congestionPeriods.length === 0) {
+        report += `2. T2：出境動線順暢，人潮順利疏運。\n`;
+    } else if (t2Res.congestionPeriods.length === 1) {
+        const p = t2Res.congestionPeriods[0];
+        report += `2. T2：出境動線有壅塞情況，壅塞時段為${p.start}~${p.end} (發生${p.duration}分鐘)，最大等候時間為 ${p.maxWait} 分鐘。\n`;
+    } else {
+        report += `2. T2：出境動線有壅塞情況：\n`;
+        t2Res.congestionPeriods.forEach((p, idx) => {
+            report += `   (${idx + 1}) 壅塞時段為${p.start}~${p.end} (發生${p.duration}分鐘)，最大等候時間為 ${p.maxWait} 分鐘。\n`;
+        });
+    }
+
+    report += `\n${genTimeStr}`;
+    document.getElementById('reportOutput').innerText = report;
+
+    // 逐分鐘表格
+    let tablesHTML = "";
+    function buildTableHTML(terminal, periods) {
+        if (periods.length === 0) return "";
+        let html = `<h3>🔴 ${terminal} 壅塞時段逐分鐘明細</h3>`;
+        periods.forEach((p, idx) => {
+            html += `<h4>🕒 時段 ${idx + 1} (${p.start} ~ ${p.end})</h4>`;
+            html += `<table class="detail-table">
+                        <tr>
+                            <th>時間</th>
+                            <th>安檢開啟數量(台)</th>
+                            <th>預估等候時間(分)</th>
+                            <th>排隊總人數(人)</th>
+                            <th>安檢區排隊人數</th>
+                        </tr>`;
+            p.rows.forEach(r => {
+                html += `<tr>
+                            <td>${r.time}</td>
+                            <td>${r.secOpen}</td>
+                            <td><b>${r.waitTime}</b></td>
+                            <td>${r.queueCount}</td>
+                            <td>${r.secQueue}</td>
+                        </tr>`;
+            });
+            html += `</table>`;
+        });
+        return html;
+    }
+
+    tablesHTML += buildTableHTML('T1 第一航廈', t1Res.congestionPeriods);
+    tablesHTML += buildTableHTML('T2 第二航廈', t2Res.congestionPeriods);
+    document.getElementById('tableOutput').innerHTML = tablesHTML;
+
+    // 繪製圖表
+    renderChart('chartT1', t1Res.fiveMinAggregated, chartT1Instance, inst => chartT1Instance = inst, waitThreshold);
+    renderChart('chartT2', t2Res.fiveMinAggregated, chartT2Instance, inst => chartT2Instance = inst, waitThreshold);
+}
+
+function renderChart(canvasId, data, chartInstance, setInstance, waitThreshold) {
+    if (chartInstance) chartInstance.destroy();
+    
+    // 如果資料是空的(解析失敗)，避免錯誤
+    if (!data || data.length === 0) return;
+
+    const labels = data.map(d => d.time);
+    const queueData = data.map(d => d.queueCount);
+    const waitData = data.map(d => d.waitTime);
+
+    const ctx = document.getElementById(canvasId).getContext('2d');
+    const newChart = new Chart(ctx, {
+        type: 'line',
+        data: {
+            labels: labels,
+            datasets: [
+                {
+                    label: '排隊總人數 (人)',
+                    data: queueData,
+                    borderColor: '#1f77b4',
+                    backgroundColor: '#1f77b4',
+                    yAxisID: 'y1',
+                    pointRadius: 1,
+                    borderWidth: 2
+                },
+                {
+                    label: '預估等候時間 (分)',
+                    data: waitData,
+                    borderColor: '#ff7f0e',
+                    backgroundColor: '#ff7f0e',
+                    yAxisID: 'y2',
+                    pointRadius: 1,
+                    borderWidth: 2
+                }
+            ]
+        },
+        plugins: [pluginBgWhite],
+        options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            interaction: { mode: 'index', intersect: false },
+            scales: {
+                x: {
+                    title: { display: true, text: '時間 (05:00 - 16:00)' },
+                    ticks: { maxRotation: 0, autoSkip: true, maxTicksLimit: 25 }
+                },
+                y1: {
+                    type: 'linear',
+                    display: true,
+                    position: 'left',
+                    min: 0,
+                    max: 400,
+                    title: { display: true, text: '排隊總人數 (人)', color: '#1f77b4' }
+                },
+                y2: {
+                    type: 'linear',
+                    display: true,
+                    position: 'right',
+                    min: 0,
+                    suggestedMax: waitThreshold + 5,
+                    title: { display: true, text: '預估等候時間 (分)', color: '#ff7f0e' },
+                    grid: { drawOnChartArea: false }
+                }
+            },
+            plugins: {
+                annotation: {
+                    annotations: {
+                        thresholdLine: {
+                            type: 'line',
+                            yScaleID: 'y2',
+                            yMin: waitThreshold,
+                            yMax: waitThreshold,
+                            borderColor: 'red',
+                            borderWidth: 2,
+                            borderDash: [6, 4],
+                            label: {
+                                display: true,
+                                content: `${waitThreshold}分鐘壅塞警戒線`,
+                                position: 'end',
+                                backgroundColor: 'rgba(255, 0, 0, 0.7)',
+                                color: 'white',
+                                font: { size: 11 }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    setInstance(newChart);
+}
+
+function copyChartToClipboard(canvasId) {
+    const canvas = document.getElementById(canvasId);
+    if (!canvas) return;
+
+    canvas.toBlob(function(blob) {
+        try {
+            const item = new ClipboardItem({ 'image/png': blob });
+            navigator.clipboard.write([item]).then(function() {
+                alert('✅ 圖表已成功複製！可直接貼上 (Ctrl+V) 至報告或對話中。');
+            }).catch(function(err) {
+                alert('❌ 複製失敗，您的瀏覽器可能不支援此功能。錯誤：' + err);
+            });
+        } catch (e) {
+            alert('❌ 複製失敗，您的瀏覽器不支援剪貼簿 API，請對圖片點擊右鍵手動複製。');
+        }
+    });
+}
+</script>
+
+</body>
+</html>
